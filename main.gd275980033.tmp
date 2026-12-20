@@ -1,0 +1,132 @@
+extends Node3D
+# Prototyp: LEERTASTE kurbeln, F Druck pumpen, Q horchen. Nur eines gleichzeitig.
+
+const SCHICHTDAUER := 180.0
+const QUOTE := 10
+
+var zeit := 0.0
+var winde := 0.0
+var druck := 100.0
+var kisten := 0
+var naechstes_klopfen := 15.0
+var klopft := 0.0      # Restzeit, in der man antworten kann
+var gehorcht := 0.0
+var gehoert := 0
+var ueberhoert := 0
+var fertig := false
+
+# Jeder Rhythmus klingt anders, der letzte bricht mitten drin ab
+const RHYTHMEN := [
+	[0.0, 0.4, 0.8],
+	[0.0, 0.25, 1.1, 1.35],
+	[0.0, 0.9, 1.2, 1.5, 2.4],
+	[0.0, 0.4],
+]
+# Wird nur beim Horchen enthüllt, immer der Reihe nach
+const BOTSCHAFTEN := [
+	"... bist du das?",
+	"... heute ist der 21. Oktober. Oder?",
+	"... geh am Freitag nicht zur Schicht.",
+	"... sie heißt Anna. Du kennst sie nicht. Noch nicht?",
+	"... deine Thermoskanne hat hier eine Delle.",
+]
+var meldung := ""
+var meldung_zeit := 0.0
+
+var anzeige: Label
+var ton: AudioStreamPlayer
+var kurbel: MeshInstance3D
+
+func _ready() -> void:
+	var kamera := Camera3D.new()
+	kamera.position = Vector3(0, 1.5, 3)
+	add_child(kamera)
+
+	var licht := OmniLight3D.new()
+	licht.position = Vector3(0, 3, 1)
+	licht.light_color = Color(1.0, 0.75, 0.45)
+	add_child(licht)
+
+	kurbel = MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(1.2, 0.15, 0.15)
+	kurbel.mesh = box
+	kurbel.position = Vector3(0, 1.3, 0)
+	add_child(kurbel)
+
+	var ebene := CanvasLayer.new()
+	add_child(ebene)
+	anzeige = Label.new()
+	anzeige.position = Vector2(30, 30)
+	ebene.add_child(anzeige)
+
+	ton = AudioStreamPlayer.new()
+	add_child(ton)
+
+# Erzeugt ein dumpfes Klopfen, damit keine Audiodatei nötig ist
+func _klopfton(schlaege: Array) -> AudioStreamWAV:
+	var rate := 22050
+	var daten := PackedByteArray()
+	daten.resize(int(rate * 3.0) * 2)
+	for i in int(rate * 3.0):
+		var t := float(i) / rate
+		var s := 0.0
+		for start in schlaege:
+			if t >= start:
+				s += sin(TAU * 90.0 * (t - start)) * exp(-(t - start) * 18.0)
+		daten.encode_s16(i * 2, int(clamp(s, -1.0, 1.0) * 30000))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = daten
+	return wav
+
+func _process(delta: float) -> void:
+	if fertig:
+		return
+	zeit += delta
+	druck -= 4.0 * delta
+
+	var horcht := Input.is_physical_key_pressed(KEY_Q)
+	if not horcht:
+		gehorcht = 0.0
+		if Input.is_physical_key_pressed(KEY_F):
+			druck = min(druck + 20.0 * delta, 100.0)
+		elif Input.is_physical_key_pressed(KEY_SPACE) and druck > 25.0:
+			winde += delta
+			kurbel.rotate_z(-3.0 * delta)
+			if winde >= 8.0:
+				winde = 0.0
+				kisten += 1
+
+	naechstes_klopfen -= delta
+	if naechstes_klopfen <= 0.0:
+		ton.stream = _klopfton(RHYTHMEN.pick_random())
+		ton.play()
+		klopft = 7.0
+		naechstes_klopfen = randf_range(18.0, 30.0)
+
+	if klopft > 0.0:
+		klopft -= delta
+		if horcht:
+			gehorcht += delta
+		if gehorcht >= 4.0:
+			meldung = BOTSCHAFTEN[min(gehoert, BOTSCHAFTEN.size() - 1)]
+			meldung_zeit = 6.0
+			gehoert += 1
+			klopft = 0.0
+		elif klopft <= 0.0:
+			ueberhoert += 1
+
+	anzeige.text = "14.10.1987  SCHICHT %d s\nKisten: %d / %d\nDruck: %d %%\nWinde: %d %%" % [
+		int(SCHICHTDAUER - zeit), kisten, QUOTE, int(max(druck, 0.0)), int(winde / 8.0 * 100)]
+
+	if meldung_zeit > 0.0:
+		meldung_zeit -= delta
+		anzeige.text += "\n\n" + meldung
+
+	if zeit >= SCHICHTDAUER:
+		fertig = true
+		var lohn := "Quote erfüllt." if kisten >= QUOTE else "Quote verfehlt."
+		anzeige.text = "SCHICHTENDE\n%s\nKisten: %d\nBeantwortet: %d\nUnbeantwortet: %d" % [
+			lohn, kisten, gehoert, ueberhoert]
