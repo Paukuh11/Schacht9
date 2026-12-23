@@ -6,8 +6,15 @@ extends Node3D
 const Sound = preload("res://sound.gd")
 const Texts = preload("res://texts.gd")
 const Shaders = preload("res://shaders.gd")
+const PauseMenu = preload("res://pause_menu.gd")
 
 const VCR_ORIGIN := Vector3(60.0, 0.0, 0.0)  # Corner with the VCR, far away from the chamber
+
+const SAVE_PATH := "user://save.cfg"
+const SLOT_Y := 0.885  # height of the VCR tape slot
+const TAPE_CHANGE_DURATION := 6.8
+const SPLASH_LOGO_TIME := 6.0
+const SPLASH_CARD_TIME := 2.8
 
 const SHIFT_DURATION := 180.0
 const QUOTAS := [8, 10, 12]  # Nights 1 to 3: -2, 0, +2 (about 15 crates are possible without listening)
@@ -149,6 +156,43 @@ var counterweight: Node3D
 var figure: Node3D
 var gears: Array = []
 var vhs_mat: ShaderMaterial
+var splash_layer: CanvasLayer
+var splash_root: Control
+var logo_rect: TextureRect
+var studios_rect: TextureRect
+var splash_text: Label
+var logo_mat: ShaderMaterial
+var studios_mat: ShaderMaterial
+var splash_index := 0
+var splash_t := 0.0
+var sting_player: AudioStreamPlayer
+var pause_menu: PauseMenu
+var skip_corridor := false
+var intro_prompt: Label
+var tape_label: Label3D
+var tape2: Node3D
+var tape2_label: Label3D
+var tv_figure: Node3D
+var vcr_flap: Node3D
+var ending_kind := 1
+var pulled_basket := false
+var decision_pull := 0.0
+var decision_done := false
+var decision_t := 0.0
+var idle_time := 0.0
+var window_figure: Node3D
+var window_joints := {}
+var window_shown := false
+var voice_player: AudioStreamPlayer3D
+var radio_player: AudioStreamPlayer3D
+var creak_player: AudioStreamPlayer
+var murmur_cache := {}
+var locker_door: Node3D
+var locker_light: OmniLight3D
+var locker_key: Node3D
+var locker_photo: Node3D
+var locker_note: Label3D
+var night_snapshot := {}
 var status_label: Label
 var shift_label: Label
 var date_label: Label
@@ -171,6 +215,13 @@ func _ready() -> void:
 	_opposite_cabin()
 	_build_hud()
 	_setup_audio()
+	pause_menu = PauseMenu.new()
+	add_child(pause_menu)
+	pause_menu.restart_night_requested.connect(_restart_night)
+	pause_menu.title_requested.connect(_to_title)
+	intro_prompt.text = Texts.INTRO_BOTTOM
+	if _has_save():
+		intro_prompt.text += "\n" + Texts.INTRO_RESUME % _saved_night()
 	if Engine.get_meta("restart", false):
 		# Restart after the final result: no intro, same nickname
 		Engine.set_meta("restart", false)
@@ -179,13 +230,21 @@ func _ready() -> void:
 		cover.visible = false
 		cover.color = Color(0, 0, 0, 0.8)
 		intro_box.visible = false
+		splash_layer.visible = false
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	else:
 		cover.color = Color(0, 0, 0, 1)
 		cover.visible = false
-		intro_box.visible = true
 		end_label.visible = false
 		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+		if Engine.get_meta("skip_splash", false) or not _splash_available():
+			Engine.set_meta("skip_splash", false)
+			splash_layer.visible = false
+			intro_box.visible = true
+		else:
+			phase = -10
+			intro_box.visible = false
+			sting_player.play()
 	_start_night()
 
 
@@ -677,17 +736,29 @@ func _opposite_cabin() -> void:
 	_cylinder(0.025, 2.3, Vector3(0, 1.2, 1.85), dark, cabin)  # Rope to haul on
 	rope_knot = _capsule(0.05, 0.14, Vector3(0, 1.4, 1.85), dark, cabin)
 
-	# Jointed figure with round limbs
-	figure = Node3D.new()
+	figure = _build_figure(cabin, joints, dark, true)
 	figure.position = Vector3(0, 0.05, 1.45)
-	cabin.add_child(figure)
+	figure.visible = false
+
+	# A second figure outside the window (night 3): stands on a ledge in the shaft, back-lit
+	window_figure = _build_figure(self, window_joints, dark, false)
+	window_figure.position = Vector3(1.4, 1.0, -3.7)
+	window_figure.visible = false
+	_box(Vector3(1.2, 0.1, 1.0), Vector3(1.4, 0.95, -3.7), IRON)
+	_box(Vector3(1.6, 2.6, 0.05), Vector3(1.4, 2.2, -4.4), Color(0.35, 0.22, 0.1), null, true)
+
+
+func _build_figure(parent: Node3D, store: Dictionary, dark: Color, sitting: bool) -> Node3D:
+	# Jointed figure with round limbs, the joints are stored in the given dictionary
+	var root := Node3D.new()
+	parent.add_child(root)
 	var hip_node := Node3D.new()
-	hip_node.position = Vector3(0, 0.55, 0)
-	figure.add_child(hip_node)
-	joints["hip"] = hip_node
+	hip_node.position = Vector3(0, 0.55 if sitting else 0.93, 0)
+	root.add_child(hip_node)
+	store["hip"] = hip_node
 	var torso_joint := Node3D.new()
 	hip_node.add_child(torso_joint)
-	joints["torso"] = torso_joint
+	store["torso"] = torso_joint
 	var torso := _capsule(0.17, 0.56, Vector3(0, 0.28, 0), dark, torso_joint)
 	torso.scale = Vector3(1.25, 1.0, 0.75)
 	_cylinder(0.05, 0.1, Vector3(0, 0.62, 0), dark, torso_joint)  # Neck
@@ -700,12 +771,12 @@ func _opposite_cabin() -> void:
 		var leg := Node3D.new()
 		leg.position = Vector3(side * 0.1, 0, 0)
 		hip_node.add_child(leg)
-		joints["leg_" + side_key] = leg
+		store["leg_" + side_key] = leg
 		_capsule(0.075, 0.46, Vector3(0, -0.23, 0), dark, leg)
 		var knee := Node3D.new()
 		knee.position = Vector3(0, -0.45, 0)
 		leg.add_child(knee)
-		joints["knee_" + side_key] = knee
+		store["knee_" + side_key] = knee
 		_ball(0.065, Vector3.ZERO, dark, knee)
 		_capsule(0.06, 0.46, Vector3(0, -0.23, 0), dark, knee)
 		var foot := _capsule(0.05, 0.22, Vector3(0, -0.47, 0.06), dark, knee)
@@ -713,26 +784,205 @@ func _opposite_cabin() -> void:
 		var shoulder := Node3D.new()
 		shoulder.position = Vector3(side * 0.25, 0.5, 0)
 		torso_joint.add_child(shoulder)
-		joints["arm_" + side_key] = shoulder
+		store["arm_" + side_key] = shoulder
 		_ball(0.065, Vector3.ZERO, dark, shoulder)
 		_capsule(0.05, 0.34, Vector3(0, -0.16, 0), dark, shoulder)
 		var elbow := Node3D.new()
 		elbow.position = Vector3(0, -0.32, 0)
 		shoulder.add_child(elbow)
-		joints["elbow_" + side_key] = elbow
+		store["elbow_" + side_key] = elbow
 		_ball(0.045, Vector3.ZERO, dark, elbow)
 		_capsule(0.042, 0.3, Vector3(0, -0.15, 0), dark, elbow)
 		_ball(0.05, Vector3(0, -0.31, 0), dark, elbow)  # Hand
-		# Start pose: sitting
-		leg.rotation_degrees.x = -90.0
-		knee.rotation_degrees.x = 90.0
-		shoulder.rotation_degrees.x = -20.0
-		elbow.rotation_degrees.x = -25.0
-	figure.visible = false
+		# Start pose
+		leg.rotation_degrees.x = -90.0 if sitting else 0.0
+		knee.rotation_degrees.x = 90.0 if sitting else 0.0
+		shoulder.rotation_degrees.x = -20.0 if sitting else 0.0
+		elbow.rotation_degrees.x = -25.0 if sitting else -4.0
+	return root
 
 
 func _joint(n: String) -> Node3D:
 	return joints[n]
+
+
+func _build_locker(pos: Vector3) -> void:
+	# Locker with a swinging door. Inside: a shelf, a note pinned to the back, and what was left for you.
+	var paint := Color(0.22, 0.3, 0.27)
+	var dark := Color(0.02, 0.02, 0.02)
+	_box(Vector3(0.03, 2.0, 0.55), pos + Vector3(-0.285, 1.0, 0), paint)
+	_box(Vector3(0.6, 0.03, 0.55), pos + Vector3(0, 1.985, 0), paint)
+	_box(Vector3(0.6, 0.03, 0.55), pos + Vector3(0, 0.015, 0), paint)
+	_box(Vector3(0.6, 2.0, 0.03), pos + Vector3(0, 1.0, -0.26), paint)
+	_box(Vector3(0.6, 2.0, 0.03), pos + Vector3(0, 1.0, 0.26), paint)
+	_box(Vector3(0.55, 0.03, 0.5), pos + Vector3(-0.02, 1.2, 0), paint)
+	# Door: hinged on the +z side, opens outwards (rotation about y)
+	locker_door = Node3D.new()
+	locker_door.position = pos + Vector3(0.3, 0.0, 0.28)
+	add_child(locker_door)
+	_box(Vector3(0.03, 1.98, 0.56), Vector3(0, 1.0, -0.28), paint, locker_door)
+	_box(Vector3(0.04, 0.12, 0.03), Vector3(0.03, 1.0, -0.48), IRON, locker_door)
+	for i in 3:
+		_box(Vector3(0.01, 0.015, 0.3), Vector3(0.02, 1.6 + i * 0.05, -0.28), dark, locker_door)
+	locker_light = OmniLight3D.new()
+	locker_light.position = pos + Vector3(-0.1, 1.7, 0)
+	locker_light.light_color = Color(1.0, 0.85, 0.6)
+	locker_light.light_energy = 0.0
+	locker_light.omni_range = 1.6
+	add_child(locker_light)
+	# Paper pinned to the back wall with the handwritten note
+	_box(Vector3(0.004, 0.34, 0.5), pos + Vector3(-0.267, 1.55, 0), Color(0.88, 0.84, 0.7))
+	locker_note = Label3D.new()
+	var hand := SystemFont.new()
+	hand.font_names = PackedStringArray(["Segoe Script", "Bradley Hand", "Comic Sans MS", "Chalkboard", "cursive"])
+	locker_note.font = hand
+	locker_note.font_size = 22
+	locker_note.pixel_size = 0.001
+	locker_note.width = 460.0
+	locker_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	locker_note.outline_size = 0
+	locker_note.modulate = Color(0.12, 0.1, 0.2)
+	locker_note.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+	locker_note.vertical_alignment = VERTICAL_ALIGNMENT_TOP
+	locker_note.rotation_degrees.y = 90.0
+	locker_note.position = pos + Vector3(-0.262, 1.7, 0.22)
+	add_child(locker_note)
+	# Night 1: a key that fits none of your doors
+	var brass := Color(0.8, 0.6, 0.2)
+	locker_key = Node3D.new()
+	locker_key.position = pos + Vector3(-0.1, 1.225, -0.12)
+	add_child(locker_key)
+	var ring := MeshInstance3D.new()
+	var torus := TorusMesh.new()
+	torus.inner_radius = 0.012
+	torus.outer_radius = 0.03
+	torus.rings = 8
+	torus.ring_segments = 6
+	ring.mesh = torus
+	ring.material_override = _material(brass)
+	locker_key.add_child(ring)
+	_box(Vector3(0.09, 0.01, 0.012), Vector3(0.065, 0, 0), brass, locker_key)
+	_box(Vector3(0.012, 0.01, 0.02), Vector3(0.095, 0, 0.012), brass, locker_key)
+	locker_key.visible = false
+	# Night 2: a photo of a girl with yellow hands
+	locker_photo = Node3D.new()
+	locker_photo.position = pos + Vector3(-0.1, 1.218, 0.12)
+	add_child(locker_photo)
+	_box(Vector3(0.1, 0.004, 0.14), Vector3.ZERO, Color(0.9, 0.88, 0.8), locker_photo)
+	_box(Vector3(0.085, 0.005, 0.11), Vector3(0, 0.001, -0.005), Color(0.2, 0.25, 0.3), locker_photo)
+	_ball(0.012, Vector3(0, 0.008, -0.01), dark, locker_photo)
+	_box(Vector3(0.016, 0.006, 0.016), Vector3(-0.025, 0.004, 0.02), Color(0.9, 0.8, 0.1), locker_photo)
+	_box(Vector3(0.016, 0.006, 0.016), Vector3(0.025, 0.004, 0.02), Color(0.9, 0.8, 0.1), locker_photo)
+	locker_photo.visible = false
+
+
+# ---------- Splash screens ----------
+
+func _splash_available() -> bool:
+	return ResourceLoader.exists("res://studio_logo.png") and ResourceLoader.exists("res://studios_text.png")
+
+
+func _build_splash() -> void:
+	splash_layer = CanvasLayer.new()
+	splash_layer.layer = 3  # above the VHS filter: the logo is shown clean
+	add_child(splash_layer)
+	splash_root = Control.new()
+	splash_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	splash_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	splash_layer.add_child(splash_root)
+	var black := ColorRect.new()
+	black.color = Color.BLACK
+	black.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	black.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	splash_root.add_child(black)
+	if not _splash_available():
+		return
+	logo_rect = TextureRect.new()
+	logo_rect.texture = load("res://studio_logo.png")
+	logo_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	logo_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	logo_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var logo_shader := Shader.new()
+	logo_shader.code = Shaders.LOGO
+	logo_mat = ShaderMaterial.new()
+	logo_mat.shader = logo_shader
+	logo_rect.material = logo_mat
+	splash_root.add_child(logo_rect)
+	studios_rect = TextureRect.new()
+	studios_rect.texture = load("res://studios_text.png")
+	studios_rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	studios_rect.stretch_mode = TextureRect.STRETCH_SCALE
+	studios_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var studios_shader := Shader.new()
+	studios_shader.code = Shaders.STUDIOS
+	studios_mat = ShaderMaterial.new()
+	studios_mat.shader = studios_shader
+	studios_rect.material = studios_mat
+	splash_root.add_child(studios_rect)
+	splash_text = _label(40)
+	splash_text.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	splash_text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	splash_text.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	splash_text.modulate.a = 0.0
+	splash_root.add_child(splash_text)
+
+
+func _splash_step(delta: float) -> void:
+	splash_t += delta
+	if splash_index == 0:
+		_update_logo()
+		if splash_t >= SPLASH_LOGO_TIME:
+			_next_splash()
+	else:
+		splash_text.text = Texts.SPLASH_CARDS[splash_index - 1]
+		splash_text.modulate.a = clampf(splash_t / 0.5, 0.0, 1.0) * clampf((SPLASH_CARD_TIME - splash_t) / 0.5, 0.0, 1.0)
+		if splash_t >= SPLASH_CARD_TIME:
+			_next_splash()
+
+
+func _update_logo() -> void:
+	# Dark first, then the eyes ignite, the light spreads, the text sweeps in white-hot and cools to gold
+	var vs := get_viewport().get_visible_rect().size
+	var side := minf(vs.x, vs.y) * 0.64
+	var text_w := side * 0.66
+	var text_h := text_w * float(studios_rect.texture.get_height()) / float(studios_rect.texture.get_width())
+	var top := (vs.y - (side + text_h * 0.9)) * 0.5
+	logo_rect.position = Vector2((vs.x - side) * 0.5, top)
+	logo_rect.size = Vector2(side, side)
+	studios_rect.size = Vector2(text_w, text_h)
+	studios_rect.position = Vector2((vs.x - text_w) * 0.5, top + side * 0.97)
+	var t := splash_t
+	var eye := 0.0
+	var flash := 0.0
+	if t >= 0.7:
+		var u := t - 0.7
+		eye = 1.0
+		if u < 0.35:
+			eye = 1.0 if int(u * 24.0) % 2 == 0 else 0.25  # quick flicker
+		flash = exp(-u * 1.4)
+	logo_mat.set_shader_parameter("eye_power", eye)
+	logo_mat.set_shader_parameter("flash", flash)
+	logo_mat.set_shader_parameter("reveal", lerpf(0.0, 1.3, smoothstep(0.0, 1.0, clampf((t - 0.9) / 1.4, 0.0, 1.0))))
+	var sweep := lerpf(-0.1, 1.15, smoothstep(0.0, 1.0, clampf((t - 2.0) / 1.0, 0.0, 1.0)))
+	var heat := 1.0 - smoothstep(0.0, 1.0, clampf((t - 3.0) / 1.8, 0.0, 1.0))
+	studios_mat.set_shader_parameter("sweep", sweep)
+	studios_mat.set_shader_parameter("heat", heat)
+	splash_root.modulate.a = 1.0 - clampf((t - 5.2) / 0.7, 0.0, 1.0)
+
+
+func _next_splash() -> void:
+	splash_index += 1
+	splash_t = 0.0
+	sting_player.stop()
+	splash_root.modulate.a = 1.0
+	if logo_rect != null:
+		logo_rect.visible = false
+		studios_rect.visible = false
+		splash_text.modulate.a = 0.0
+	if splash_index > Texts.SPLASH_CARDS.size():
+		splash_layer.visible = false
+		phase = -1
+		intro_box.visible = true
 
 
 # ---------- Interface ----------
@@ -833,6 +1083,7 @@ func _build_hud() -> void:
 	bottom_label.text = Texts.INTRO_BOTTOM
 	bottom_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	intro_box.add_child(bottom_label)
+	intro_prompt = bottom_label
 
 	# VHS filter over everything
 	var vhs_layer := CanvasLayer.new()
@@ -847,6 +1098,7 @@ func _build_hud() -> void:
 	vhs_mat = ShaderMaterial.new()
 	vhs_mat.shader = shader
 	screen_rect.material = vhs_mat
+	_build_splash()
 
 
 # ---------- Audio ----------
@@ -912,6 +1164,27 @@ func _setup_audio() -> void:
 	steps_player.unit_size = 4.0
 	add_child(steps_player)
 
+	sting_player = AudioStreamPlayer.new()
+	sting_player.stream = Sound.logo_sting()
+	sting_player.volume_db = -2.0
+	add_child(sting_player)
+
+	radio_player = AudioStreamPlayer3D.new()
+	radio_player.position = Vector3(-1.9, 0.96, -2.5)
+	radio_player.unit_size = 3.0
+	add_child(radio_player)
+
+	voice_player = AudioStreamPlayer3D.new()
+	voice_player.position = Vector3(-2.8, 0.7, -1.0)
+	voice_player.unit_size = 4.0
+	voice_player.volume_db = -6.0
+	add_child(voice_player)
+
+	creak_player = AudioStreamPlayer.new()
+	creak_player.stream = Sound.creak()
+	creak_player.volume_db = -6.0
+	add_child(creak_player)
+
 	if AudioServer.get_bus_effect_count(0) == 0:
 		var reverb := AudioEffectReverb.new()
 		reverb.room_size = 0.85
@@ -975,7 +1248,10 @@ func _build_anteroom() -> void:
 	# Anteroom: lamp, lockers, notice board
 	_corridor_lamp(Vector3(0, 2.95, 5.5), 3.5)
 	for i in 4:
-		_box(Vector3(0.6, 2.0, 0.55), Vector3(-2.7, 1.0, 3.0 + i * 0.6), Color(0.22, 0.3, 0.27))
+		if i == 1:
+			_build_locker(Vector3(-2.7, 0.0, 3.0 + i * 0.6))
+		else:
+			_box(Vector3(0.6, 2.0, 0.55), Vector3(-2.7, 1.0, 3.0 + i * 0.6), Color(0.22, 0.3, 0.27))
 	_box(Vector3(0.04, 0.7, 1.0), Vector3(-2.97, 1.7, 6.5), Color(0.45, 0.3, 0.15))
 	var notice_board := Label3D.new()
 	notice_board.text = "ANSCHLAG\nKEINE PAUSEN\nIN DER SCHICHT"
@@ -1017,23 +1293,41 @@ func _intro_camera() -> void:
 	var pt := 0.0
 	var bob := sin(t_anim * 7.0) * 0.025
 	if phase == -1:
-		pos = VCR_ORIGIN + Vector3(sin(t_anim * 0.3) * 0.04, 1.25, 1.35)
-		pt = -0.32
+		pos = VCR_ORIGIN + Vector3(sin(t_anim * 0.3) * 0.04, 1.02, 1.4)
+		pt = -0.14
 	elif phase == -7:
-		var f := smoothstep(0.0, 1.0, clampf((phase_t - 1.6) / 1.2, 0.0, 1.0))
-		pos = VCR_ORIGIN + Vector3(0, lerpf(1.25, 1.2, f), lerpf(1.35, 0.75, f))
-		pt = lerpf(-0.32, -0.1, f)
+		var f := smoothstep(0.0, 1.0, clampf((phase_t - 2.0) / 0.9, 0.0, 1.0))
+		pos = VCR_ORIGIN + Vector3(0, lerpf(1.02, 1.1, f), lerpf(1.4, 0.8, f))
+		pt = lerpf(-0.14, -0.02, f)
 	elif phase == 7:
 		var f := smoothstep(0.0, 1.0, clampf(phase_t / 1.4, 0.0, 1.0))
 		pos = Vector3(0, lerpf(1.5, 2.2, f), lerpf(-0.8, -2.5, f))
 		pt = lerpf(0.0, -0.12, f)
 	elif phase == 5:
-		var f := smoothstep(0.0, 1.0, clampf(phase_t / 1.0, 0.0, 1.0))
-		pos = VCR_ORIGIN + Vector3(0, lerpf(1.2, 1.25, f), lerpf(0.75, 1.35, f))
-		pt = lerpf(-0.1, -0.32, f)
+		var f := smoothstep(0.0, 1.0, clampf(phase_t / 0.8, 0.0, 1.0))
+		pos = VCR_ORIGIN + Vector3(0, lerpf(1.1, 1.02, f), lerpf(0.8, 1.4, f))
+		pt = lerpf(-0.02, -0.14, f)
 	elif phase == 6:
-		pos = VCR_ORIGIN + Vector3(0, 1.25, 1.35)
-		pt = -0.32
+		pos = VCR_ORIGIN + Vector3(0, 1.02, 1.4)
+		pt = -0.14
+	elif phase == 8:
+		var f := smoothstep(0.0, 1.0, clampf((phase_t - 5.6) / 0.9, 0.0, 1.0))
+		pos = VCR_ORIGIN + Vector3(0, lerpf(1.02, 1.1, f), lerpf(1.4, 0.8, f))
+		pt = lerpf(-0.14, -0.02, f)
+	elif phase == 9:
+		# Walk from the desk through the door to your locker, then lean in to read the note
+		var t := phase_t
+		if t < 2.6:
+			pos = Vector3(0, 1.5 + bob, lerpf(-0.8, 2.9, t / 2.6))
+		elif t < 4.4:
+			var f := smoothstep(0.0, 1.0, (t - 2.6) / 1.8)
+			pos = Vector3(lerpf(0.0, -1.3, f), 1.5 + bob * (1.0 - f), lerpf(2.9, 3.6, f))
+			yw = lerpf(0.0, PI / 2.0, f)
+		else:
+			var f := smoothstep(0.0, 1.0, clampf((t - 4.4) / 3.0, 0.0, 1.0))
+			pos = Vector3(lerpf(-1.3, -1.45, f), 1.5, 3.6)
+			yw = PI / 2.0
+			pt = lerpf(0.0, 0.03, f)
 	elif phase == -3:
 		var f := clampf(phase_t / 7.0, 0.0, 1.0)
 		pos = Vector3(0, 1.6 + bob, lerpf(21.0, 5.0, f))
@@ -1147,6 +1441,11 @@ func _start_night() -> void:
 	figure.visible = false
 	card_node.visible = _has_anomaly("timecard")
 	card_date.text = "%02d.10" % (13 + night)
+	idle_time = 0.0
+	window_shown = false
+	window_figure.visible = false
+	tape_label.text = "SCHACHT 9\n%d.10.1987" % (13 + night)
+	night_snapshot = {"heard": heard_total, "log": knock_log_all.size()}
 	items_letter.visible = false
 	items_shoe.visible = false
 	knock_log.clear()
@@ -1164,20 +1463,113 @@ func _next_night() -> void:
 	end_label.visible = false
 	phase = 0
 	phase_t = 0.0
+	impulse = 1.0
+	_save_game()
+
+
+func _restart_night() -> void:
+	# From the pause menu: start the current night again
+	heard_total = night_snapshot["heard"]
+	knock_log_all.resize(night_snapshot["log"])
+	_start_night()
+	phase = 0
+	phase_t = 0.0
+
+
+func _to_title() -> void:
+	Engine.set_meta("skip_splash", true)
+	get_tree().reload_current_scene()
+
+
+func _begin_tape_insert() -> void:
+	intro_box.visible = false
+	tape_label.text = "SCHACHT 9\n%d.10.1987" % (13 + night)
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+	phase = -7
+	phase_t = 0.0
+	clack_player.play()
+
+
+func _start_final_eject() -> void:
+	# The ending depends on how much you listened and whether you pulled up the last crate
+	var total := heard_total + ignored_total
+	var ratio := float(heard_total) / maxf(float(total), 1.0)
+	ending_kind = (1 if ratio >= 0.5 else 0) + (1 if pulled_basket else 0)
+	tape2_label.text = nickname.to_upper() if nickname != "" else "DU"
+	phase = 5
+	phase_t = 0.0
+	cover.visible = false
+	end_label.visible = false
+	_clear_slip()
+	impulse = 1.0
+
+
+func _murmur(clarity: float, duration: float, muffled: bool, seed_value: int) -> AudioStream:
+	var key := "%s_%s_%s_%s" % [clarity, duration, muffled, seed_value]
+	if not murmur_cache.has(key):
+		murmur_cache[key] = Sound.murmur(clarity, duration, muffled, seed_value)
+	return murmur_cache[key]
+
+
+func _has_save() -> bool:
+	return FileAccess.file_exists(SAVE_PATH)
+
+
+func _saved_night() -> int:
+	var cfg := ConfigFile.new()
+	if cfg.load(SAVE_PATH) != OK:
+		return 1
+	return cfg.get_value("run", "night", 1)
+
+
+func _save_game() -> void:
+	var cfg := ConfigFile.new()
+	cfg.set_value("run", "night", night)
+	cfg.set_value("run", "nickname", nickname)
+	cfg.set_value("run", "heard_total", heard_total)
+	cfg.set_value("run", "ignored_total", ignored_total)
+	cfg.set_value("run", "quotas_met", quotas_met)
+	cfg.set_value("run", "crates_total", crates_total)
+	cfg.set_value("run", "previous_heard", previous_heard)
+	cfg.set_value("run", "night_ok", night_ok)
+	cfg.set_value("run", "knock_log_all", knock_log_all)
+	cfg.save(SAVE_PATH)
+
+
+func _load_game() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SAVE_PATH) != OK:
+		return
+	night = cfg.get_value("run", "night", 1)
+	nickname = cfg.get_value("run", "nickname", "")
+	heard_total = cfg.get_value("run", "heard_total", 0)
+	ignored_total = cfg.get_value("run", "ignored_total", 0)
+	quotas_met = cfg.get_value("run", "quotas_met", 0)
+	crates_total = cfg.get_value("run", "crates_total", 0)
+	previous_heard = cfg.get_value("run", "previous_heard", 0)
+	night_ok = cfg.get_value("run", "night_ok", [])
+	knock_log_all = cfg.get_value("run", "knock_log_all", [])
+	Engine.set_meta("nickname", nickname)
+
+
+func _delete_save() -> void:
+	if _has_save():
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(SAVE_PATH))
 
 
 func _start_interlude() -> void:
+	# After the result: walk to your locker, open it, read the note
 	_clear_slip()
-	end_label.visible = true
-	phase = 4
+	cover.visible = false
+	end_label.visible = false
+	phase = 9
+	phase_t = 0.0
 	seq_t = 0.0
-	seq_text = _interlude_text()
-	cover.color = Color(0, 0, 0, 1)
-	end_label.text = ""
-
-
-func _interlude_text() -> String:
-	return _with_name(Texts.interlude(night, heard_night, crates >= quota))
+	seq_text = _with_name(Texts.note(night, heard_night, crates >= quota))
+	locker_note.text = ""
+	locker_key.visible = night == 1
+	locker_photo.visible = night == 2
+	footstep_timer = 0.0
 
 
 func _icon_style(fill: Color, border: Color, round_corners: bool, size: float) -> StyleBoxFlat:
@@ -1360,10 +1752,14 @@ func _build_vcr_corner() -> void:
 	# TV
 	_box(Vector3(0.7, 0.55, 0.5), o + Vector3(0, 1.1, -0.25), Color(0.2, 0.18, 0.15))
 	tv_screen = _box(Vector3(0.5, 0.4, 0.02), o + Vector3(0, 1.1, 0.01), Color(0.05, 0.07, 0.06), null, true)
-	# VCR with tape slot, buttons and display
-	_box(Vector3(0.52, 0.1, 0.34), o + Vector3(0, 0.85, 0.2), Color(0.14, 0.14, 0.15))
-	_box(Vector3(0.4, 0.025, 0.02), o + Vector3(0, 0.88, 0.372), dark)
-	_box(Vector3(0.14, 0.03, 0.01), o + Vector3(0.14, 0.835, 0.372), dark)
+	# VCR with tape slot (hinged flap), buttons and display
+	_box(Vector3(0.52, 0.13, 0.34), o + Vector3(0, 0.865, 0.2), Color(0.14, 0.14, 0.15))
+	_box(Vector3(0.44, 0.05, 0.02), o + Vector3(0, SLOT_Y, 0.372), dark)
+	vcr_flap = Node3D.new()
+	vcr_flap.position = o + Vector3(0, SLOT_Y + 0.025, 0.383)
+	add_child(vcr_flap)
+	_box(Vector3(0.44, 0.045, 0.012), Vector3(0, -0.0225, 0), Color(0.09, 0.09, 0.1), vcr_flap)
+	_box(Vector3(0.14, 0.03, 0.01), o + Vector3(0.15, 0.835, 0.372), dark)
 	for i in 4:
 		_box(Vector3(0.04, 0.015, 0.01), o + Vector3(-0.2 + i * 0.06, 0.835, 0.372), Color(0.3, 0.3, 0.3))
 	vcr_display = Label3D.new()
@@ -1372,7 +1768,7 @@ func _build_vcr_corner() -> void:
 	vcr_display.pixel_size = 0.0008
 	vcr_display.outline_size = 0
 	vcr_display.modulate = Color(1.6, 1.0, 0.3)
-	vcr_display.position = o + Vector3(0.14, 0.835, 0.38)
+	vcr_display.position = o + Vector3(0.15, 0.835, 0.38)
 	add_child(vcr_display)
 	# Light
 	var lamp := OmniLight3D.new()
@@ -1387,105 +1783,215 @@ func _build_vcr_corner() -> void:
 	tv_light.light_energy = 0.0
 	tv_light.omni_range = 2.2
 	add_child(tv_light)
-	# Tape
-	tape = Node3D.new()
-	add_child(tape)
-	_box(Vector3(0.19, 0.025, 0.105), Vector3.ZERO, Color(0.05, 0.05, 0.06), tape)
-	_box(Vector3(0.13, 0.003, 0.07), Vector3(0, 0.0135, 0.005), Color(0.85, 0.82, 0.7), tape)
-	_box(Vector3(0.05, 0.003, 0.025), Vector3(0, 0.0135, -0.035), Color(0.1, 0.1, 0.12), tape)
-	var label_sticker := Label3D.new()
-	label_sticker.text = "SCHACHT 9\n14.10.1987"
-	label_sticker.font_size = 28
-	label_sticker.pixel_size = 0.0007
-	label_sticker.outline_size = 0
-	label_sticker.modulate = Color(0.1, 0.08, 0.06)
-	label_sticker.rotation_degrees.x = -90.0
-	label_sticker.position = Vector3(0, 0.016, 0.005)
-	tape.add_child(label_sticker)
+	# Tapes: the one that is inserted, and a second one for one of the endings
+	var first := _build_tape("SCHACHT 9\n14.10.1987")
+	tape = first[0]
+	tape_label = first[1]
+	var second := _build_tape("")
+	tape2 = second[0]
+	tape2_label = second[1]
+	tape2.position = o + Vector3(0.55, 0.8125, 0.12)
+	tape2.rotation_degrees.y = 25.0
+	tape2.visible = false
+	# Silhouette that stands in the TV screen in one ending
+	tv_figure = Node3D.new()
+	tv_figure.position = o + Vector3(0, 1.02, 0.03)
+	add_child(tv_figure)
+	_capsule(0.035, 0.22, Vector3.ZERO, dark, tv_figure)
+	_ball(0.032, Vector3(0, 0.14, 0), dark, tv_figure)
+	tv_figure.visible = false
+
+
+func _build_tape(text: String) -> Array:
+	var t := Node3D.new()
+	add_child(t)
+	_box(Vector3(0.19, 0.025, 0.105), Vector3.ZERO, Color(0.05, 0.05, 0.06), t)
+	_box(Vector3(0.13, 0.003, 0.07), Vector3(0, 0.0135, 0.005), Color(0.85, 0.82, 0.7), t)
+	_box(Vector3(0.05, 0.003, 0.025), Vector3(0, 0.0135, -0.035), Color(0.1, 0.1, 0.12), t)
+	var label := Label3D.new()
+	label.text = text
+	label.font_size = 28
+	label.pixel_size = 0.0007
+	label.outline_size = 0
+	label.modulate = Color(0.1, 0.08, 0.06)
+	label.rotation_degrees.x = -90.0
+	label.position = Vector3(0, 0.016, 0.005)
+	t.add_child(label)
+	return [t, label]
+
+
+# Tape poses relative to the VCR origin: [position, rotation_x, flap_degrees]
+func _tape_insert_pose(t: float) -> Array:
+	var pos := Vector3(0, 0.95, 0.85)
+	var rot := -12.0
+	var flap := 0.0
+	if t < 0.6:
+		# lined up with the slot
+		var f := smoothstep(0.0, 1.0, t / 0.6)
+		pos = Vector3(0, lerpf(0.95, SLOT_Y, f), lerpf(0.85, 0.55, f))
+		rot = lerpf(-12.0, 0.0, f)
+	elif t < 1.2:
+		# pushed towards the slot, the flap opens just before contact
+		var f := smoothstep(0.0, 1.0, (t - 0.6) / 0.6)
+		pos = Vector3(0, SLOT_Y, lerpf(0.55, 0.40, f))
+		rot = 0.0
+		flap = -70.0 * clampf((t - 0.75) / 0.2, 0.0, 1.0)
+	elif t < 1.7:
+		# pushed in until a little sticks out
+		var f := smoothstep(0.0, 1.0, (t - 1.2) / 0.5)
+		pos = Vector3(0, SLOT_Y, lerpf(0.40, 0.3475, f))
+		rot = 0.0
+		flap = -70.0
+	elif t < 2.4:
+		# the drive grabs it and pulls it in
+		var f := smoothstep(0.0, 1.0, (t - 1.7) / 0.7)
+		pos = Vector3(0, SLOT_Y, lerpf(0.3475, 0.22, f))
+		rot = 0.0
+		flap = -70.0
+	else:
+		pos = Vector3(0, SLOT_Y, 0.22)
+		rot = 0.0
+		flap = -70.0 * (1.0 - clampf((t - 2.4) / 0.2, 0.0, 1.0))
+	return [pos, rot, flap]
+
+
+func _tape_eject_pose(t: float) -> Array:
+	var pos := Vector3(0, SLOT_Y, 0.22)
+	var flap := 0.0
+	if t < 0.3:
+		flap = -70.0 * t / 0.3
+	elif t < 1.0:
+		var f := smoothstep(0.0, 1.0, (t - 0.3) / 0.7)
+		pos.z = lerpf(0.22, 0.50, f)
+		flap = -70.0
+	elif t < 1.3:
+		pos.z = 0.50
+		flap = -70.0 * (1.0 - (t - 1.0) / 0.3)
+	else:
+		pos.z = 0.50
+	return [pos, 0.0, flap]
 
 
 func _animate_vcr() -> void:
 	var o := VCR_ORIGIN
 	var tv_on := 0.0
 	var display_text := ""
-	var tape_pos := o + Vector3(0, 0.9, 0.75)
-	var tape_rot := -8.0
+	var pose: Array = [Vector3(0, 0.95, 0.85), -12.0, 0.0]
 	var tape_scale := 1.0
 	var tape_visible := false
 	var sx := 1.0
 	var sy := 1.0
+	var hand := Vector3(0.05, 1.1, 1.1)  # where the tape is held up towards the camera
 	if phase == -1:
 		tape_visible = true
-		tape_pos.y += sin(t_anim * 1.6) * 0.012
+		pose[0] += Vector3(0, sin(t_anim * 1.6) * 0.012, 0)
 		tv_on = 0.5
 		display_text = "--:--"
 	elif phase == -7:
 		tape_visible = true
-		var f1 := smoothstep(0.0, 1.0, clampf(phase_t / 0.5, 0.0, 1.0))
-		var f2 := smoothstep(0.0, 1.0, clampf((phase_t - 0.5) / 1.1, 0.0, 1.0))
-		tape_pos = o + Vector3(0, lerpf(0.9, 0.885, f1), lerpf(0.75, 0.22, f2))
-		tape_rot = lerpf(-8.0, 0.0, f1)
-		tv_on = 0.5 if phase_t < 1.7 else 1.0
-		display_text = "--:--" if phase_t < 1.6 else ("LOAD" if phase_t < 2.1 else "PLAY")
+		pose = _tape_insert_pose(phase_t)
+		tv_on = 0.5 if phase_t < 1.9 else 1.0
+		display_text = "--:--" if phase_t < 1.7 else ("LOAD" if phase_t < 2.2 else "PLAY")
 	elif phase == 5:
 		var t := phase_t
-		tape_visible = t < 3.6
-		tape_pos = o + Vector3(0, 0.885, 0.22)
-		tape_rot = 0.0
-		tv_on = 1.0 if t < 2.6 else 0.0
-		display_text = "PLAY" if t < 0.8 else ("STOP" if t < 1.4 else "EJECT")
-		var fa := smoothstep(0.0, 1.0, clampf((t - 1.4) / 0.9, 0.0, 1.0))
-		tape_pos.z = lerpf(0.22, 0.62, fa)
-		var fb := smoothstep(0.0, 1.0, clampf((t - 2.3) / 1.3, 0.0, 1.0))
-		tape_pos = tape_pos.lerp(o + Vector3(0.1, 1.25, 1.25), fb)
-		tape_rot = lerpf(0.0, -40.0, fb)
-		tape_scale = lerpf(1.0, 1.6, fb)
-		sy = 1.0 - smoothstep(0.0, 1.0, clampf((t - 1.8) / 0.5, 0.0, 1.0))
-		sx = 1.0 - smoothstep(0.0, 1.0, clampf((t - 2.3) / 0.3, 0.0, 1.0))
-		if t >= 3.4:
+		tape_visible = t < 2.7
+		pose = _tape_eject_pose(t)
+		display_text = "PLAY" if t < 0.2 else "EJECT"
+		if t >= 1.3:
+			var f := smoothstep(0.0, 1.0, clampf((t - 1.3) / 1.1, 0.0, 1.0))
+			pose = [Vector3(0, SLOT_Y, 0.5).lerp(hand, f), lerpf(0.0, -35.0, f), 0.0]
+			tape_scale = lerpf(1.0, 1.5, f)
+		tv_on = 1.0
+		if ending_kind != 0:
+			# the TV switches off: first a line, then a dot
+			sy = 1.0 - smoothstep(0.0, 1.0, clampf((t - 1.6) / 0.5, 0.0, 1.0))
+			sx = 1.0 - smoothstep(0.0, 1.0, clampf((t - 2.1) / 0.3, 0.0, 1.0))
+			if t >= 2.5:
+				tv_on = 0.0
+		else:
+			tv_on = 0.35
+		if t >= 2.9:
 			display_text = ""
+	elif phase == 6:
+		if ending_kind == 2:
+			display_text = "REC" if int(t_anim * 1.5) % 2 == 0 else ""
+		elif ending_kind == 0:
+			tv_on = 0.35
+			display_text = "--:--"
+	elif phase == 8:
+		var t := phase_t
+		tape_visible = true
+		tv_on = 0.5
+		if t < 1.3:
+			pose = _tape_eject_pose(t)
+			display_text = "EJECT"
+		elif t < 2.1:
+			var f := smoothstep(0.0, 1.0, (t - 1.3) / 0.8)
+			pose = [Vector3(0, SLOT_Y, 0.5).lerp(hand, f), lerpf(0.0, -35.0, f), 0.0]
+			tape_scale = lerpf(1.0, 1.5, f)
+		elif t < 2.7:
+			pose = [hand + Vector3(sin(t * 5.0) * 0.01, 0, 0), -35.0 + sin(t * 6.0) * 4.0, 0.0]
+			tape_scale = 1.5
+		elif t < 3.4:
+			var f := smoothstep(0.0, 1.0, (t - 2.7) / 0.7)
+			pose = [hand.lerp(Vector3(0, 0.95, 0.85), f), lerpf(-35.0, -12.0, f), 0.0]
+			tape_scale = lerpf(1.5, 1.0, f)
+		else:
+			var ti := t - 3.4
+			pose = _tape_insert_pose(ti)
+			tv_on = 0.5 if ti < 1.9 else 1.0
+			display_text = "--:--" if ti < 1.7 else ("LOAD" if ti < 2.2 else "PLAY")
 	tape.visible = tape_visible
-	tape.position = tape_pos
-	tape.rotation_degrees.x = tape_rot
+	tape.position = o + (pose[0] as Vector3)
+	tape.rotation_degrees.x = pose[1]
 	tape.scale = Vector3(tape_scale, tape_scale, tape_scale)
+	vcr_flap.rotation_degrees.x = pose[2]
 	vcr_display.text = display_text
 	tv_screen.visible = tv_on > 0.0
 	tv_screen.scale = Vector3(maxf(sx, 0.02), maxf(sy, 0.02), 1.0)
 	var g := randf_range(0.2, 0.55) * tv_on
 	(tv_screen.material_override as ShaderMaterial).set_shader_parameter("tint", Color(g, g, g * 1.05))
 	tv_light.light_energy = tv_on * 0.8
+	tape2.visible = phase == 6 and ending_kind == 2
+	tv_figure.visible = ending_kind == 0 and (phase == 6 or (phase == 5 and phase_t > 2.4))
 
 
 func _input(event: InputEvent) -> void:
+	# Splash screens: any key or click skips to the next one
+	if phase == -10:
+		var pressed := false
+		if event is InputEventKey:
+			pressed = (event as InputEventKey).pressed and not (event as InputEventKey).echo
+		elif event is InputEventMouseButton:
+			pressed = (event as InputEventMouseButton).pressed
+		if pressed:
+			_next_splash()
+		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED and phase >= 0:
 		var m := event as InputEventMouseMotion
-		yaw = clampf(yaw - m.relative.x * 0.0025, -1.5, 1.5)
-		pitch = clampf(pitch - m.relative.y * 0.0025, -0.6, 0.45)
+		yaw = clampf(yaw - m.relative.x * pause_menu.sensitivity, -1.5, 1.5)
+		pitch = clampf(pitch - m.relative.y * pause_menu.sensitivity, -0.6, 0.45)
 	elif event is InputEventMouseButton and phase >= 0:
 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	elif event is InputEventKey:
 		var k := event as InputEventKey
 		if phase == -4:
 			_terminal_key(k)
-		elif _is_enter(k) and phase == -1:
-			intro_box.visible = false
-			Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
-			phase = -7
-			phase_t = 0.0
-			clack_player.play()
+		elif phase == -1 and k.pressed and not k.echo and (_is_enter(k) or (k.physical_keycode == KEY_C and _has_save())):
+			if k.physical_keycode == KEY_C:
+				_load_game()
+				skip_corridor = true
+			_begin_tape_insert()
 		elif _is_enter(k) and phase == 3 and night < 3 and slip_ready:
 			_start_interlude()
 		elif _is_enter(k) and phase == 3 and night == 3 and afterword_shown:
-			phase = 5
-			phase_t = 0.0
-			cover.visible = false
-			end_label.visible = false
-			_clear_slip()
-			impulse = 1.0
-		elif _is_enter(k) and phase == 4:
-			seq_t = 99999.0
-		elif k.pressed and k.physical_keycode == KEY_ESCAPE:
-			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+			_start_final_eject()
+		elif _is_enter(k) and phase == 9:
+			if seq_t * 24.0 < seq_text.length():
+				seq_t = seq_text.length() / 24.0 + 0.01
+			else:
+				phase = 8
+				phase_t = 0.0
 		elif k.pressed and k.physical_keycode == KEY_R and phase == 6:
 			Engine.set_meta("restart", true)
 			get_tree().reload_current_scene()
@@ -1495,6 +2001,11 @@ func _input(event: InputEvent) -> void:
 
 func _process(delta: float) -> void:
 	t_anim += delta
+	pause_menu.enabled = phase != -10
+	pause_menu.can_restart = phase == 0 and not finished
+	if phase == -10:
+		_splash_step(delta)
+		return
 	if phase < 0:
 		_intro_step(delta)
 	elif not finished:
@@ -1508,14 +2019,16 @@ func _process(delta: float) -> void:
 func _intro_step(delta: float) -> void:
 	phase_t += delta
 	if phase == -7:
-		# Tape is inserted: cassette catches, drive pulls it in, VCR whirrs
+		# Tape is inserted: it is lined up, pushed in until the drive grabs it and pulls it in
 		var t0 := phase_t - delta
-		if t0 < 0.5 and phase_t >= 0.5:
+		if t0 < 0.95 and phase_t >= 0.95:
 			ratchet_player.play()
-		if t0 < 1.6 and phase_t >= 1.6:
+		if t0 < 1.7 and phase_t >= 1.7:
 			clonk_player.play()
 			whirr_player.play()
-		if phase_t >= 2.8:
+		if t0 < 2.4 and phase_t >= 2.4:
+			clack_player.play()
+		if phase_t >= 3.0:
 			phase = -2
 			phase_t = 0.0
 			cover.color = Color(0, 0, 0, 1)
@@ -1524,11 +2037,16 @@ func _intro_step(delta: float) -> void:
 			end_label.visible = true
 	elif phase == -2:
 		if phase_t >= 1.8:
-			phase = -3
-			phase_t = 0.0
 			cover.visible = false
 			cover.color = Color(0, 0, 0, 0.8)
 			end_label.visible = false
+			if skip_corridor:
+				skip_corridor = false
+				_start_night()
+				phase = 0
+			else:
+				phase = -3
+			phase_t = 0.0
 	elif phase == -3:
 		_walk_steps(delta)
 		if phase_t >= 7.0:
@@ -1610,9 +2128,24 @@ func _game_step(delta: float) -> void:
 	# Anomaly: the radio reports an accident, dated next week
 	if _has_anomaly("radio") and not radio_played and shift_time >= 70.0 and message_time <= 0.0:
 		radio_played = true
+		radio_player.stream = _murmur(0.2 + 0.25 * (night - 1), 6.0, false, 11 + night)
+		radio_player.play()
 		message = "Radio: ... Grubenunglück in Sektor 14 ... am 21. Oktober ..."
 		message_time = 8.0
 		impulse = 0.6
+
+	# A muffled voice comes through the pipe while you listen to a knock
+	if listening and knock_remaining > 0.0 and pipe_walk > 0.6:
+		if not voice_player.playing:
+			voice_player.stream = _murmur(0.35 + 0.15 * (night - 1), 4.0, true, 31 + night)
+			voice_player.play()
+	elif voice_player.playing:
+		voice_player.stop()
+
+	if cranking or pumping:
+		idle_time = 0.0
+	else:
+		idle_time += delta
 
 	if shift_time >= SHIFT_DURATION:
 		_end_shift()
@@ -1670,6 +2203,10 @@ func _end_shift() -> void:
 			unheard.append(_with_name(Texts.message_line(night, idx, previous_heard)))
 	rewind_duration = 4.5 + 1.8 * unheard.size()
 	night_ok.append(crates >= quota)
+	decision_pull = 0.0
+	decision_done = false
+	decision_t = 0.0
+	pulled_basket = false
 	phase = 7
 	phase_t = 0.0
 	rewind_idx = -1
@@ -1689,25 +2226,56 @@ func _prepare_basket() -> void:
 	basket_tick = 0.0
 
 
+func _begin_rewind() -> void:
+	phase = 1
+	phase_t = 0.0
+	rewind_idx = -1
+	impulse = 0.8
+
+
+# Night 3: the crate hangs just below the window. Pull it up (hold SPACE) or let it hang.
+func _decision_step(delta: float) -> void:
+	cranking = false
+	if not decision_done:
+		if phase_t > 2.0 and Input.is_physical_key_pressed(KEY_SPACE):
+			cranking = true
+			decision_pull = minf(decision_pull + delta / 3.0, 1.0)
+		if decision_pull >= 1.0:
+			decision_done = true
+			pulled_basket = true
+			decision_t = 0.0
+			clack_player.play()
+		elif phase_t > 14.0:
+			decision_done = true
+			pulled_basket = false
+			decision_t = 0.0
+	else:
+		decision_t += delta
+		if decision_t >= (4.5 if pulled_basket else 3.0):
+			_begin_rewind()
+
+
 func _outro(delta: float) -> void:
 	phase_t += delta
 	if phase == 7:
-		# The last crate is pulled up to the window and the camera leans over the sill
-		basket_tick -= delta
-		if phase_t < 2.6 and basket_tick <= 0.0:
-			ratchet_player.play()
-			basket_tick = 0.22
-		if phase_t >= 6.0:
-			phase = 1
-			phase_t = 0.0
-			rewind_idx = -1
-			impulse = 0.8
+		if night == 3:
+			_decision_step(delta)
+		else:
+			# The last crate is pulled up to the window and the camera leans over the sill
+			basket_tick -= delta
+			if phase_t < 2.6 and basket_tick <= 0.0:
+				ratchet_player.play()
+				basket_tick = 0.22
+			if phase_t >= 6.0:
+				_begin_rewind()
 	elif phase == 1:
 		var idx := floori((phase_t - 1.0) / 1.8)
 		if idx != rewind_idx:
 			rewind_idx = idx
 			if idx >= 0 and idx < unheard.size():
-				knock_player.stream = Sound.knock_tone(RHYTHMS[idx % RHYTHMS.size()])
+				knock_pattern = RHYTHMS[idx % RHYTHMS.size()]
+				knock_t0 = t_anim
+				knock_player.stream = Sound.knock_tone(knock_pattern)
 				knock_player.volume_db = -4.0
 				knock_player.play()
 		winch = (1.0 - fposmod(phase_t * 0.7, 1.0)) * CRATE_TIME
@@ -1728,23 +2296,49 @@ func _outro(delta: float) -> void:
 		_update_slip()
 		if night == 3 and not afterword_shown and phase_t >= slip_end + 2.5:
 			afterword_shown = true
-	elif phase == 4:
-		seq_t += delta
-		end_label.text = seq_text.substr(0, int(seq_t * 28.0))
-		if seq_t >= seq_text.length() / 28.0 + 3.0:
+	elif phase == 9:
+		# Locker scene: footsteps while walking, the door creaks open, the note is typed out
+		var t0 := phase_t - delta
+		if phase_t < 4.4:
+			_walk_steps(delta)
+		if t0 < 4.4 and phase_t >= 4.4:
+			creak_player.play()
+		if phase_t >= 5.6:
+			seq_t += delta
+			locker_note.text = seq_text.substr(0, int(seq_t * 24.0))
+			if seq_t * 24.0 >= seq_text.length() + 24.0 * 9.0:
+				phase = 8
+				phase_t = 0.0
+	elif phase == 8:
+		# Tape change: eject, hold it up, swap the label, insert the next night
+		var t0 := phase_t - delta
+		if t0 < 0.3 and phase_t >= 0.3:
+			clonk_player.play()
+		if t0 < 2.1 and phase_t >= 2.1:
+			tape_label.text = "SCHACHT 9\n%d.10.1987" % (14 + night)
+			ratchet_player.play()
+		if t0 < 4.3 and phase_t >= 4.3:
+			ratchet_player.play()
+		if t0 < 5.1 and phase_t >= 5.1:
+			clonk_player.play()
+			whirr_player.play()
+		if t0 < 5.8 and phase_t >= 5.8:
+			clack_player.play()
+		if phase_t >= TAPE_CHANGE_DURATION:
 			_next_night()
 	elif phase == 5:
-		# Tape is ejected and taken out, the TV switches off
+		# Tape is ejected and taken out, depending on the ending the TV switches off
 		var t0 := phase_t - delta
-		if t0 < 1.4 and phase_t >= 1.4:
+		if t0 < 0.3 and phase_t >= 0.3:
 			clonk_player.play()
-		if t0 < 2.4 and phase_t >= 2.4:
+		if t0 < 1.4 and phase_t >= 1.4:
 			ratchet_player.play()
 		if phase_t >= 4.4:
 			phase = 6
 			phase_t = 0.0
 			end_label.text = "ENDE DER AUFNAHME\n\n[R]  Neustart"
 			end_label.visible = true
+			_delete_save()
 
 
 # ---------- Presentation ----------
@@ -1781,6 +2375,13 @@ func _animate(delta: float) -> void:
 	if phase == 7:
 		target = 1.5
 		crate_speed = 3.0
+		if night == 3:
+			# decision: the crate hangs below the sill, it rises with every turn of the crank
+			if not decision_done:
+				target = lerpf(-1.4, 1.5, decision_pull)
+			elif not pulled_basket:
+				target = -6.0
+				crate_speed = 2.0
 	crate_y = move_toward(crate_y, target, crate_speed * delta)
 	basket_light.light_energy = 1.8 if phase == 7 else 0.0
 	crate.position.y = crate_y
@@ -1815,6 +2416,12 @@ func _animate(delta: float) -> void:
 	pipe_mesh.position.x = -2.9 + pulse * 0.012
 
 	_animate_figure(delta)
+	_animate_window_figure(delta)
+	var door_f := 0.0
+	if phase == 9:
+		door_f = smoothstep(0.0, 1.0, clampf((phase_t - 4.4) / 1.2, 0.0, 1.0))
+	locker_door.rotation_degrees.y = -110.0 * door_f
+	locker_light.light_energy = 1.2 * door_f
 	crate_thermos.visible = _has_anomaly("thermos") and crates >= 4
 
 	# Winch: soft ratchet clicks, one heavy clunk per turn, plus rope friction
@@ -1835,6 +2442,8 @@ func _animate(delta: float) -> void:
 		fov_target = 46.0
 	if phase == 7:
 		fov_target = 50.0
+	if phase == 9 and phase_t > 4.4:
+		fov_target = 40.0
 	camera.fov = lerpf(camera.fov, fov_target, 1.0 - exp(-8.0 * delta))
 	hiss_player.volume_db = lerpf(hiss_player.volume_db, -12.0 if pumping else -60.0, 10.0 * delta)
 	hum_player.pitch_scale = 3.0 if phase == 1 else 1.0
@@ -1870,6 +2479,10 @@ func _animate(delta: float) -> void:
 		base_level = 0.3
 	elif phase == 6:
 		base_level = 0.15
+	elif phase == 8:
+		base_level = 0.3
+	elif phase == 9:
+		base_level = 0.12
 	impulse = maxf(impulse - delta * 0.7, 0.0)
 	disturbance = lerpf(disturbance, clampf(base_level + impulse, 0.0, 1.0), 0.1)
 	vhs_mat.set_shader_parameter("disturbance", disturbance)
@@ -1881,6 +2494,28 @@ func _animate(delta: float) -> void:
 	snow = lerpf(snow, snow_target, 0.25)
 	vhs_mat.set_shader_parameter("time_s", t_anim)
 	vhs_mat.set_shader_parameter("snow", snow)
+
+
+# Night 3: someone stands outside the window. When you stop working, he raises a hand.
+func _animate_window_figure(delta: float) -> void:
+	var should_show := night == 3 and knock_count >= 2 and phase == 0
+	window_figure.visible = should_show
+	if not should_show:
+		return
+	if not window_shown:
+		window_shown = true
+		impulse = 0.6
+	var waving := idle_time > 1.2
+	var k := 1.0 - exp(-5.0 * delta)
+	var w := sin(t_anim * 6.0)
+	var arm_target := (-150.0 + w * 14.0) if waving else 4.0
+	var elbow_target := (-25.0 - w * 15.0) if waving else -4.0
+	var arm_r: Node3D = window_joints["arm_r"]
+	var elbow_r: Node3D = window_joints["elbow_r"]
+	arm_r.rotation_degrees.x = lerpf(arm_r.rotation_degrees.x, arm_target, k)
+	elbow_r.rotation_degrees.x = lerpf(elbow_r.rotation_degrees.x, elbow_target, k)
+	var torso_j: Node3D = window_joints["torso"]
+	torso_j.rotation_degrees.x = 2.0 + sin(t_anim * 1.4) * 1.5
 
 
 # Pose of the silhouette: sits, stands (when knocking) and mirrors you (anomaly)
@@ -1898,9 +2533,9 @@ func _animate_figure(delta: float) -> void:
 	var mode := ""
 	if _has_anomaly("mirror"):
 		if cranking:
-			mode = "lauschen"
+			mode = "glass"
 		elif listening:
-			mode = "ziehen"
+			mode = "haul"
 	if knock_remaining > 0.0 or mode != "":
 		hip = 0.93
 		leg = 0.0
@@ -1910,7 +2545,7 @@ func _animate_figure(delta: float) -> void:
 		arm_r = 0.0
 		elbow_l = -4.0
 		elbow_r = -4.0
-	if mode == "ziehen":
+	if mode == "haul":
 		# You listen, he hauls hand over hand: reach up, bend the elbow, pull to the chest
 		haul_phase += 4.0 * delta
 		var wl := 0.5 + 0.5 * sin(haul_phase)
@@ -1923,7 +2558,7 @@ func _animate_figure(delta: float) -> void:
 		lean = 8.0 + 5.0 * cos(haul_phase)
 		tempo = 14.0
 		rope_knot.position.y = 1.35 + 0.3 * sin(haul_phase)
-	elif mode == "lauschen":
+	elif mode == "glass":
 		# You crank, he puts a hand on the glass and listens
 		lean = 14.0
 		arm_r = -85.0
@@ -1946,6 +2581,12 @@ func _animate_figure(delta: float) -> void:
 func _update_hud_outro() -> void:
 	shift_label.text = ""
 	subtitle.text = ""
+	# Night 3 decision: a thin bar fills while you crank the last crate up (it pulses until you start)
+	if phase == 7 and night == 3 and not decision_done and phase_t > 2.0:
+		listen_bar.max_value = 1.0
+		listen_bar.value = decision_pull
+		listen_bar.visible = true
+		listen_bar.modulate.a = (0.5 + 0.5 * sin(t_anim * 4.0)) if decision_pull < 0.01 else 1.0
 	if phase == 3:
 		if night < 3 and slip_ready:
 			subtitle.text = "[ENTER]"
@@ -1976,6 +2617,8 @@ func _update_hud() -> void:
 		_update_hud_outro()
 		return
 	status_label.text = "PLAY >"
+	listen_bar.max_value = LISTEN_TIME
+	listen_bar.modulate.a = 1.0
 	listen_bar.visible = listening and knock_remaining > 0.0 and phase == 0
 	listen_bar.value = listened
 	_update_crate_icons()

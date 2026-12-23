@@ -90,3 +90,45 @@ void fragment() {
 	COLOR = vec4(col, 1.0);
 }
 """
+
+# Studio logo: black at first, the eyes ignite, light spreads from the eyes over the picture
+const LOGO := """
+shader_type canvas_item;
+uniform float reveal = 0.0;
+uniform float eye_power = 0.0;
+uniform float flash = 0.0;
+uniform vec2 eye_l = vec2(0.461, 0.328);
+uniform vec2 eye_r = vec2(0.586, 0.328);
+
+void fragment() {
+	vec4 tex = texture(TEXTURE, UV);
+	// remove the dark-grey picture background and fade the edges, so no rectangle shows on the black screen
+	vec3 base = max(tex.rgb - vec3(0.05), vec3(0.0)) * 1.08;
+	float edge = smoothstep(0.0, 0.05, min(min(UV.x, 1.0 - UV.x), min(UV.y, 1.0 - UV.y)));
+	vec2 c = (eye_l + eye_r) * 0.5;
+	float lit = (1.0 - smoothstep(reveal - 0.3, reveal, distance(UV, c))) * edge;
+	vec2 a = (UV - eye_l) / vec2(0.055, 0.034);
+	vec2 b = (UV - eye_r) / vec2(0.055, 0.034);
+	float em = clamp(max(1.0 - length(a), 1.0 - length(b)) * 3.0, 0.0, 1.0);
+	vec3 body = base * lit * (1.0 - em);
+	vec3 eyes = base * em * eye_power * (1.0 + flash * 1.5);
+	float glow = (exp(-dot(a, a) * 0.5) + exp(-dot(b, b) * 0.5)) * eye_power * (0.35 + flash);
+	COLOR = vec4(body + eyes + vec3(1.0, 0.7, 0.25) * glow * 0.6, 1.0);
+}
+"""
+
+# "STUDIOS" text: a bright edge sweeps from left to right, then the glow cools down to gold
+const STUDIOS := """
+shader_type canvas_item;
+uniform float sweep = -0.2;
+uniform float heat = 1.0;
+
+void fragment() {
+	vec4 t = texture(TEXTURE, UV);
+	float vis = 1.0 - smoothstep(sweep - 0.08, sweep, UV.x);
+	float front = exp(-pow((UV.x - sweep) * 10.0, 2.0));
+	vec3 hot = mix(t.rgb, vec3(1.0, 0.95, 0.8), heat * 0.8);
+	vec3 col = hot * (1.0 + heat * 0.6) + vec3(1.0, 0.9, 0.6) * front * 0.8;
+	COLOR = vec4(col, t.a * vis);
+}
+"""

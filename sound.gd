@@ -183,3 +183,124 @@ static func whirr() -> AudioStreamWAV:
 	wav.mix_rate = rate
 	wav.data = data
 	return wav
+
+
+# Studio logo sting: boom when the eyes ignite, rising shimmer, whoosh with the text sweep, soft chime
+static func logo_sting() -> AudioStreamWAV:
+	var rate := 22050
+	var n := int(rate * 6.4)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var lp := 0.0
+	for i in n:
+		var t := float(i) / rate
+		var s := 0.0
+		if t >= 0.7:
+			var d := t - 0.7
+			s += sin(TAU * 48.0 * d) * exp(-d * 2.2) * 0.9
+			s += sin(TAU * 96.0 * d) * exp(-d * 3.5) * 0.4
+			s += randf_range(-1.0, 1.0) * exp(-d * 14.0) * 0.35
+		if t >= 0.9 and t < 3.4:
+			var u := clampf((t - 0.9) / 2.1, 0.0, 1.0)
+			s += sin(TAU * (300.0 + 260.0 * u) * t) * u * (1.0 - clampf((t - 3.0) / 0.4, 0.0, 1.0)) * 0.07
+		if t >= 2.0 and t < 3.1:
+			var w := sin(PI * (t - 2.0) / 1.1)
+			lp = lerpf(lp, randf_range(-1.0, 1.0), 0.25)
+			s += lp * w * w * 0.35
+		if t >= 3.0:
+			var c := t - 3.0
+			s += (sin(TAU * 784.0 * c) + sin(TAU * 1175.0 * c) * 0.6 + sin(TAU * 1568.0 * c) * 0.3) * exp(-c * 1.8) * 0.12
+		s *= 1.0 - clampf((t - 5.6) / 0.8, 0.0, 1.0)
+		data.encode_s16(i * 2, int(clamp(s, -1.0, 1.0) * 26000))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	return wav
+
+
+# Door of the locker: slow, creaking sweep
+static func creak() -> AudioStreamWAV:
+	var rate := 22050
+	var n := int(rate * 1.3)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var ph := 0.0
+	for i in n:
+		var t := float(i) / rate
+		var f := lerpf(90.0, 170.0, t / 1.3) + sin(TAU * 9.0 * t) * 12.0
+		ph += TAU * f / rate
+		var env := sin(PI * t / 1.3) * 0.5
+		var s := (sin(ph) + sin(ph * 2.0) * 0.5 + sin(ph * 3.0) * 0.3) * env * 0.5 + randf_range(-1.0, 1.0) * 0.04 * env
+		data.encode_s16(i * 2, int(clamp(s, -1.0, 1.0) * 20000))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	return wav
+
+
+# Unintelligible speech: a buzzing voice through three formant filters, spoken in syllables.
+# clarity (0 to 1): how clear the voice is, the rest is hiss. muffled: as if heard through a wall.
+static func murmur(clarity: float, duration: float, muffled: bool, seed_value: int) -> AudioStreamWAV:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = seed_value
+	var rate := 11025
+	var n := int(rate * duration)
+	var buf := PackedFloat32Array()
+	buf.resize(n)
+	var vowels := [
+		[730.0, 1090.0, 2440.0], [530.0, 1840.0, 2480.0], [270.0, 2290.0, 3010.0],
+		[570.0, 840.0, 2410.0], [300.0, 870.0, 2240.0],
+	]
+	var bandwidths := [90.0, 110.0, 160.0]
+	var gains := [1.0, 0.7, 0.35]
+	var pos := int(rate * rng.randf_range(0.05, 0.2))
+	var glottal := 0.0
+	while pos < n:
+		var syllable := int(rate * rng.randf_range(0.11, 0.24))
+		var gap_s := rng.randf_range(0.03, 0.1) if rng.randf() > 0.2 else rng.randf_range(0.22, 0.4)
+		var f0 := rng.randf_range(95.0, 130.0)
+		var formants: Array = vowels[rng.randi_range(0, vowels.size() - 1)]
+		var a1 := [0.0, 0.0, 0.0]
+		var a2 := [0.0, 0.0, 0.0]
+		var scale_in := [0.0, 0.0, 0.0]
+		for k in 3:
+			var r := exp(-PI * bandwidths[k] / rate)
+			a1[k] = 2.0 * r * cos(TAU * formants[k] / rate)
+			a2[k] = -r * r
+			scale_in[k] = (1.0 - r) * gains[k]
+		var y1 := [0.0, 0.0, 0.0]
+		var y2 := [0.0, 0.0, 0.0]
+		for j in syllable:
+			var idx := pos + j
+			if idx >= n:
+				break
+			var env := minf(float(j) / (rate * 0.015), 1.0) * minf(float(syllable - j) / (rate * 0.04), 1.0)
+			glottal += f0 * (1.0 + 0.03 * sin(TAU * 5.0 * float(idx) / rate)) / rate
+			var exc := fmod(glottal, 1.0) - 0.5
+			var voice := 0.0
+			for k in 3:
+				var yk: float = exc * scale_in[k] + a1[k] * y1[k] + a2[k] * y2[k]
+				y2[k] = y1[k]
+				y1[k] = yk
+				voice += yk
+			var burst := rng.randf_range(-1.0, 1.0) * 0.25 * maxf(1.0 - float(j) / (rate * 0.02), 0.0)
+			buf[idx] = (voice * 2.0 + burst) * env
+		pos += syllable + int(rate * gap_s)
+	var data := PackedByteArray()
+	data.resize(n * 2)
+	var low := 0.0
+	var voice_gain := 0.35 + 0.65 * clarity
+	var hiss_gain := (1.0 - clarity) * (0.12 if muffled else 0.3)
+	for i in n:
+		var s := buf[i] * voice_gain + rng.randf_range(-1.0, 1.0) * hiss_gain
+		if muffled:
+			low = lerpf(low, s, 0.18)
+			s = low * 1.6
+		data.encode_s16(i * 2, int(clamp(s, -1.0, 1.0) * 18000))
+	var wav := AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = rate
+	wav.data = data
+	return wav

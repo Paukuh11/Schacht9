@@ -4,6 +4,8 @@ extends RefCounted
 const INTRO_TOP := "SCHACHT 9\n\nSektor 41 - Nachtschicht - Oktober 1987"
 const INTRO_BOTTOM := "[ENTER]  Band einlegen"
 const AFTERWORD := "Wen lässt du gerade warten, {n}?"
+const INTRO_RESUME := "[C]  Fortsetzen: Nacht %d"
+const SPLASH_CARDS := ["Gemacht mit Godot Engine"]
 
 # Night 1: he feels his way closer. Everyday life, small details, confusion.
 const NIGHT_1 := [
@@ -83,30 +85,21 @@ static func date_text(n: int) -> String:
 	return "%d. Oktober 1987" % (13 + n)
 
 
-# Interlude after night 1 and 2: depends on what the player did
-static func interlude(night: int, heard: int, quota_ok: bool) -> String:
-	var found_item := ""
-	var note := ""
+# Note in the locker after night 1 and 2: depends on what the player did
+static func note(night: int, heard: int, quota_ok: bool) -> String:
 	if night == 1:
-		found_item = "Im Spind: ein Schlüssel, der zu keiner deiner Türen passt."
 		if heard >= 6:
-			note = "Du hast fast alles gehört, {n}.\nDanke. Das hat mich gehalten."
+			return "Du hast fast alles gehört, {n}.\nDanke. Das hat mich gehalten."
 		elif heard >= 2:
-			note = "Du hast ein paar Mal geantwortet.\nIch habe mitgezählt, {n}."
-		else:
-			note = "Du hast mich kaum gehört, {n}.\nIch klopfe weiter."
-	else:
-		found_item = "Im Spind: ein Foto. Ein Mädchen, die Hände gelb vor Farbe."
-		if quota_ok and heard >= 3:
-			note = "Du hast beides geschafft, {n}.\nDas geht nicht lange gut."
-		elif quota_ok:
-			note = "Die Quote steht. Ich habe zugesehen,\nwie du an mir vorbeigekurbelt hast."
-		elif heard >= 3:
-			note = "Du hast Kisten verloren, weil du zugehört hast.\nIch weiß, was das kostet, {n}."
-		else:
-			note = "Weder Kisten noch ich. Das tut mir leid, {n}."
-	return "%s   Schichtende   06:02\nDu stempelst aus.\n\n%s\nDazu ein Zettel in deiner Handschrift:\n\n%s\n\n%s   Nacht %d   22:40" % [
-		date_text(night), found_item, note, date_text(night + 1), night + 1]
+			return "Du hast ein paar Mal geantwortet.\nIch habe mitgezählt, {n}."
+		return "Du hast mich kaum gehört, {n}.\nIch klopfe weiter."
+	if quota_ok and heard >= 3:
+		return "Du hast beides geschafft, {n}.\nDas geht nicht lange gut."
+	elif quota_ok:
+		return "Die Quote steht. Ich habe zugesehen,\nwie du an mir vorbeigekurbelt hast."
+	elif heard >= 3:
+		return "Du hast Kisten verloren, weil du zugehört hast.\nIch weiß, was das kostet, {n}."
+	return "Weder Kisten noch ich. Das tut mir leid, {n}."
 
 
 # Terminal pages in the anteroom (capital letters without umlauts, like 1987)
